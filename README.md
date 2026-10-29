@@ -66,8 +66,9 @@ ready-made connection URI, which is what `writer.yaml` uses.
    three instances, and an INSERT on a replica being refused.
 5. Deletes the primary pod and prints each change of primary and cluster
    status, with seconds since the kill, until the cluster is healthy again.
-6. Stops the writer and prints its log around the outage: a few `FAIL` lines,
-   then `OK` lines answered by the new primary.
+6. Stops the writer and prints its log around the outage: `FAIL` lines for
+   the 15 to 30 seconds without a primary (a long run is shortened to its
+   first and last three), then `OK` lines answered by the new primary.
 7. Checks every row the writer was told was committed is still in the table.
 
 A full run takes about 3 to 5 minutes, most of it the first image download.

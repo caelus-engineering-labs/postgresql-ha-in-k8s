@@ -134,14 +134,24 @@ echo "$new was promoted. $old came back on its own and now follows $new as a rep
 say "6. What the client saw (only ever connected to pg-rw)"
 kubectl -n "$ns" exec writer -- touch /tmp/stop
 kubectl -n "$ns" wait pod/writer --for=jsonpath='{.status.phase}'=Succeeded --timeout=30s >/dev/null
-log=$(get logs writer | sed "$ipmap")
-# The failed writes, with a few lines of context either side.
+# Keep only the reason from psql's errors: the address is always pg-rw's.
+log=$(get logs writer | sed -e "$ipmap" -e 's/psql: error: connection to server at .* failed: //')
+# The outage, with a few lines of context either side. A long run of
+# failures is cut to its first and last three.
 echo "$log" | awk '
   { line[NR] = $0 }
   / FAIL / { if (!first) first = NR; last = NR }
   END {
     if (!first) { for (i = NR - 5; i <= NR; i++) if (i > 0) print "  " line[i]; exit }
-    for (i = first - 3; i <= last + 3; i++) if (i > 0 && i <= NR) print "  " line[i]
+    for (i = first - 3; i <= last + 3; i++) {
+      if (i < 1 || i > NR) continue
+      if (last - first > 6 && i == first + 3) {
+        printf "  ... %d more failed attempts ...\n", last - first - 5
+        i = last - 3
+        continue
+      }
+      print "  " line[i]
+    }
   }'
 fails=$(echo "$log" | grep -c ' FAIL ' || true)
 echo
