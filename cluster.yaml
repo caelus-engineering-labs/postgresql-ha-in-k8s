@@ -1,0 +1,27 @@
+# A three-instance PostgreSQL cluster, run by the CloudNativePG operator.
+#
+# One instance is the primary, the other two stream its WAL as hot standbys.
+# The operator watches them all; when the primary dies it promotes the most
+# up-to-date standby and repoints the services below. No Patroni, no etcd,
+# no custom image: the operator keeps its state in the Kubernetes API.
+#
+# The operator creates, for a cluster named pg:
+#   pg-rw   Service  always the current primary (read/write)
+#   pg-ro   Service  the standbys only (read-only)
+#   pg-r    Service  any instance (read-only)
+#   pg-app  Secret   user "app", its password and a ready-made URI for pg-rw
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pg-ha
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg
+  namespace: pg-ha
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.6-minimal-trixie
+  storage:
+    size: 1Gi

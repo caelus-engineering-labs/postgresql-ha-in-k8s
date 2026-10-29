@@ -1,0 +1,46 @@
+# A client that never stops writing: one INSERT through pg-rw every half
+# second, one log line per attempt. It only knows the service name, so a
+# failover shows up as a short run of FAIL lines and then OK again, with a
+# different primary answering.
+#
+# It reuses the PostgreSQL image for psql, so there is nothing to build.
+# `touch /tmp/stop` inside the pod ends the loop and keeps the logs.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: writer
+  namespace: pg-ha
+spec:
+  restartPolicy: Never
+  containers:
+    - name: writer
+      image: ghcr.io/cloudnative-pg/postgresql:18.6-minimal-trixie
+      env:
+        - name: DB
+          valueFrom:
+            secretKeyRef:
+              name: pg-app
+              key: uri
+        # Give up quickly on a dead primary instead of hanging.
+        - name: PGCONNECT_TIMEOUT
+          value: "2"
+        - name: PGOPTIONS
+          value: "-c statement_timeout=2000"
+      command:
+        - bash
+        - -c
+        - |
+          until psql "$DB" -qc 'CREATE TABLE IF NOT EXISTS ticks (
+                  id     bigserial PRIMARY KEY,
+                  at     timestamptz NOT NULL DEFAULT now(),
+                  server inet NOT NULL DEFAULT inet_server_addr())'; do
+            sleep 1
+          done
+          while [ ! -f /tmp/stop ]; do
+            if r=$(psql "$DB" -XAtqc 'INSERT INTO ticks DEFAULT VALUES RETURNING id, server' 2>&1); then
+              echo "$(date +%T) OK   id=${r%%|*} primary=${r#*|}"
+            else
+              echo "$(date +%T) FAIL $(echo "$r" | head -1)"
+            fi
+            sleep 0.5
+          done

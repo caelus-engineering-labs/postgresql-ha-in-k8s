@@ -1,157 +1,120 @@
 # postgresql-ha-in-k8s
 
-A reference project demonstrating **RAFT-based distributed consensus,
-automatic failover, and network-partition tolerance** for PostgreSQL on
-Kubernetes, using [etcd](https://etcd.io/) (RAFT) + [Patroni](https://patroni.readthedocs.io/)
-for leader election and [Chaos Mesh](https://chaos-mesh.org/) for fault
-injection.
-
-See [docs/architecture.md](docs/architecture.md) for how the pieces fit
-together and why etcd+Patroni (rather than PostgreSQL alone, or MySQL) is
-the right stack for a genuine RAFT demo.
-
-> An earlier, naive version of this repo (`legacy-manual-failover/`) hardcoded
-> `postgres-0` as the primary with no consensus and no automatic failover —
-> kept around for contrast. This README describes the current version.
-
-## What you'll see
-
-- **etcd** running as a real 3-node RAFT group (you can watch its term
-  number and leader change with `etcdctl endpoint status`).
-- **Patroni** using that RAFT group to elect exactly one PostgreSQL
-  primary at a time, and to fail over automatically when it dies.
-- **Two Kubernetes Services** (`postgres-primary`, `postgres-replica`)
-  that always route to the current truth, with no client reconfiguration
-  needed across a failover.
-- **Chaos Mesh** scenarios to kill the leader pod, fail a follower, and
-  network-partition a minority node — with scripts that watch the cluster
-  react in real time.
-
-## Prerequisites
-
-- Docker (running)
-- [kind](https://kind.sigs.k8s.io/)
-- `kubectl`
-- `curl` (used by the Chaos Mesh installer script)
-
-## Quickstart
+PostgreSQL high availability on Kubernetes, kept as small as possible:
+three PostgreSQL instances, a client that keeps writing, and a killed primary
+that the cluster recovers from without help.
 
 ```bash
-make up              # create a 1 control-plane + 3 worker kind cluster
-make build            # build the Patroni+PostgreSQL image and load it into kind
-make deploy            # deploy etcd (3 nodes) then Patroni-managed PostgreSQL (3 nodes)
-make status             # see the Raft view, Patroni's view, and current role labels
-make chaos-install        # install Chaos Mesh (only needed once)
+./demo.sh
 ```
 
-Then, in one terminal, start the write-availability probe:
+That is the whole demo. It runs on any single-node cluster (Docker Desktop,
+minikube, OrbStack, kind) and from Git Bash on Windows. Nothing gets built;
+every image is an official one.
+
+## What is in here
+
+| File          | What it is                                                                 |
+|---------------|-----------------------------------------------------------------------------|
+| `cluster.yaml` | The namespace and one `Cluster` resource: 3 instances, 1 GiB each          |
+| `writer.yaml`  | A pod that INSERTs through the `pg-rw` service twice a second, forever     |
+| `demo.sh`      | Installs the operator, applies both files, kills the primary, reports      |
+
+The HA itself comes from [CloudNativePG](https://cloudnative-pg.io/), a
+Kubernetes operator for PostgreSQL. `demo.sh` installs it straight from its
+official release manifest (v1.30.1) and uses its PostgreSQL 18.6 image.
+
+## How it works
+
+```
+                      writer pod
+                          |
+                    Service pg-rw  ---- always points at the primary
+                          |
+        +-----------------+------------------+
+        |                 |                  |
+     pg-1 (primary) --WAL--> pg-2 (replica)  pg-3 (replica)
+        \__________________________________/
+                          |
+               CloudNativePG operator
+     watches the instances, promotes a replica when the
+     primary goes, repoints pg-rw, turns the old primary
+     into a replica when it comes back
+```
+
+- **Streaming replication.** The primary ships its write-ahead log to both
+  replicas as it writes it. Replicas serve reads and refuse writes.
+- **Failure detection and promotion.** The operator notices the primary is
+  gone, picks the replica that has received the most WAL and promotes it.
+- **Stable endpoint.** Clients connect to `pg-rw`, never to a pod. The
+  operator moves the service to the new primary, so the client needs no
+  change and no restart.
+- **Self-healing.** The killed pod is recreated on its old volume, rewinds
+  whatever it wrote that the new primary never saw, and rejoins as a replica.
+
+The operator also creates `pg-ro` (replicas only, for read scaling) and `pg-r`
+(any instance), plus a `pg-app` secret with the `app` user's password and a
+ready-made connection URI, which is what `writer.yaml` uses.
+
+## What `demo.sh` shows
+
+1. Installs the operator and waits for it.
+2. Applies `cluster.yaml` and waits for all three instances. Prints the pods
+   with their role (`primary` / `replica`) and the services.
+3. Starts the writer. Each log line says which pod accepted the row.
+4. Shows replication: `pg_stat_replication` on the primary, row counts on all
+   three instances, and an INSERT on a replica being refused.
+5. Deletes the primary pod and prints each change of primary and cluster
+   status, with seconds since the kill, until the cluster is healthy again.
+6. Stops the writer and prints its log around the outage: a few `FAIL` lines,
+   then `OK` lines answered by the new primary.
+7. Checks every row the writer was told was committed is still in the table.
+
+A full run takes about 3 to 5 minutes, most of it the first image download.
+Running it again starts from a clean namespace. When you are done:
 
 ```bash
-make watch
+./demo.sh down
 ```
 
-...and in another, run a demo:
+If your kubectl has several contexts, the script prefers `docker-desktop`.
+Pick another with `KUBE_CONTEXT=minikube ./demo.sh`.
+
+## Things to try afterwards
 
 ```bash
-make demo-kill-leader      # kill the current PostgreSQL leader, watch re-election
-make demo-kill-follower     # fail a replica for 60s, watch it catch back up
-make demo-partition          # isolate one node from the other two for 3 minutes
+kubectl -n pg-ha get pods -L cnpg.io/instanceRole        # who is primary now
+kubectl -n pg-ha exec -it pg-1 -c postgres -- psql -d app  # a psql shell (as postgres)
+kubectl -n pg-ha get cluster pg -w                         # watch status, then in
+kubectl -n pg-ha delete pod <primary>                      # another terminal, kill it again
 ```
 
-Tear everything down with `make down`.
+Start a fresh writer with `kubectl -n pg-ha delete pod writer` and
+`kubectl apply -f writer.yaml`, then follow it with
+`kubectl -n pg-ha logs -f writer`.
 
-## What to actually watch during each demo
+## Asynchronous replication and lost writes
 
-**`make demo-kill-leader`** — the leader pod is deleted. `make watch`
-should show a short run of `FAIL` lines (typically well under the 30s DCS
-lease TTL, often just a handful of seconds), then resume `OK` once a
-majority of etcd members grant the new leader's lease and the new primary
-starts accepting writes. `make status` afterwards shows a *different* pod
-now holding `role=master`.
+Replication here is asynchronous: the primary confirms a commit before the
+replicas have it. A primary that crashes can take its last few commits with it,
+and step 7 of the demo would report them. Deleting a pod lets PostgreSQL shut
+down cleanly, so the demo normally reports nothing lost.
 
-**`make demo-kill-follower`** — a replica is made unavailable for 60s
-without touching the leader. `make watch` should show **zero** `FAIL`
-lines throughout — proof that follower loss doesn't affect availability,
-in contrast to leader loss.
+To trade some write latency for zero data loss, require one replica to confirm
+every commit by adding this to the `Cluster` spec in `cluster.yaml`:
 
-**`make demo-partition`** — one node (its Postgres pod *and* its etcd
-pod together) is cut off from the other two, bidirectionally, for 3
-minutes. This is the important one:
-
-- The isolated node can never see a majority of etcd (it's 1 of 3), so it
-  can never win a leader election, no matter what it thinks locally.
-- The majority side (2 of 3) still has an etcd Raft quorum, so if the
-  isolated node *happened to be* the primary, the majority elects a new
-  one after the lease expires.
-- At no point do both sides believe they are the primary — `make status`
-  during the partition will show at most one `Leader` in `patronictl
-  list`, queried from the majority side. This is what an **odd-sized**
-  Raft membership guarantees: a 1-vs-2 split can never produce two
-  quorums.
-
-Note: the node that regains leadership on the majority side is decided by
-a race and is **not guaranteed to differ** from the pre-partition leader —
-in testing, partitioning away the existing leader produced a new leader
-on the majority side; a separate leader-*kill* test re-elected the exact
-same pod once it restarted and rejoined in time. Both are correct
-outcomes; what matters is that exactly one leader ever exists.
-
-If you want to see what happens *without* this guarantee, try changing
-`replicas: 3` to `replicas: 2` in `manifests/etcd/statefulset.yaml` and
-`manifests/patroni/statefulset.yaml` (and the corresponding
-`--initial-cluster` / `PATRONI_ETCD3_HOSTS` lists) — a 1-vs-1 split has no
-majority on either side, and you'll see the whole cluster correctly
-refuse to elect anyone rather than accept writes on two sides.
-
-## Project layout
-
-```
-cluster/                kind cluster definition
-docker/patroni-postgres/ Dockerfile + static Patroni config + role-labeling callback
-manifests/etcd/          the RAFT layer: a 3-node etcd StatefulSet
-manifests/patroni/       RBAC, secret, Services, the Patroni/PostgreSQL StatefulSet
-chaos/                   Chaos Mesh PodChaos/NetworkChaos scenario manifests
-scripts/                 setup, deploy, status, and demo automation (see Makefile)
-docs/architecture.md     how etcd+Patroni map to RAFT concepts, tunables, diagrams
-legacy-manual-failover/  the original hand-rolled, non-consensus version
+```yaml
+  postgresql:
+    synchronous:
+      method: any
+      number: 1
 ```
 
-## Validated against a live cluster
+## Caveats
 
-This repo was built and exercised end-to-end on a real kind cluster
-(3 workers, one etcd/Patroni pod per node) before being committed, not
-just checked for YAML/syntax validity. Observed results:
+This is a teaching demo, not a production template. All three instances run
+on one node, so it shows recovery from a dead PostgreSQL, not from a dead
+machine. There are no backups, no resource limits and no monitoring.
 
-- **Leader kill**: ~27s write-availability gap (bounded by the 30s DCS
-  `ttl`), then a clean promotion with the WAL timeline incrementing.
-- **Network partition (flagship)**: the majority side (2 of 3) correctly
-  elected a new leader without ever losing its own quorum view; the
-  isolated minority never claimed leadership at any point; on
-  reconnection the previously-isolated node rejoined as a replica with
-  zero lag, no manual intervention.
-- **Follower failure**: zero write-availability impact throughout, full
-  catch-up after the failure window ended.
-
-Two non-obvious things that came out of that testing, both already
-reflected in the manifests/scripts:
-
-1. The official `quay.io/coreos/etcd` image has no shell, so
-   `manifests/etcd/statefulset.yaml` drives etcd entirely through
-   `args:` with Kubernetes' own `$(POD_NAME)` substitution rather than a
-   wrapper script.
-2. Patroni's `on_role_change` callback only fires on a role
-   *transition* — it does not fire for the very first bootstrap. The
-   image's `patroni.yml` registers the same script for `on_start` too,
-   which is what actually labels a freshly-bootstrapped cluster's pods.
-
-## Notes and caveats
-
-- This is a **learning/demo reference**, not a production template:
-  credentials are in plaintext `Secret` manifests, TLS is not configured
-  for etcd or PostgreSQL client connections, and etcd/Patroni cluster
-  membership is static (3 replicas, no dynamic add/remove).
-- MySQL was intentionally not used here: neither Group Replication nor
-  Galera implement RAFT (see `docs/architecture.md`). If you specifically
-  need a MySQL-based demo, look at `dolthub/dolt` (uses a Go RAFT library)
-  or MySQL Group Replication with an honest label of "Paxos-derived", not
-  "RAFT".
+The earlier version of this repo (Patroni, a 3-node etcd, Chaos Mesh, a custom
+image on kind) is in the git history at commit `db35bbd`.

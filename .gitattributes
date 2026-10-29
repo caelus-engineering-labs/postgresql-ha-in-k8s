@@ -1,0 +1,3 @@
+# Everything at LF, even where Git for Windows would check out CRLF: bash
+# scripts break on CRLF, and so would the scripts embedded in the YAML.
+* text=auto eol=lf
